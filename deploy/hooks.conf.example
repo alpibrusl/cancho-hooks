@@ -7,6 +7,10 @@
 # The TCP port, 1 to 65535. Below 1024 needs a capability the unit does not grant: put a reverse proxy in front instead.
 port = 8080
 
+# The address it listens on (docs/design.md section 55): `loopback` (the default) is 127.0.0.1 alone, so only this machine can
+# connect: put the reverse proxy on the same host. `any` is every interface, as before section 55 (a container sets it).
+#bind = loopback
+
 # The data directory: the events log (events.seg, events-N.seg, events.first), delivery.seg, compact.lock and (without a database)
 # endpoints.conf. The unit's StateDirectory.
 dir = /var/lib/hooks

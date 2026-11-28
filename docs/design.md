@@ -2547,3 +2547,37 @@ So a kept `https` delivery costs about what a plain `http` one does, on both bui
 **Measured.** On the data directory a 15.8-hour chaos soak left behind (2.06 GB of events log in 1,919 segments, 12 MB of delivery log, 1.25 million event records; Linux x86-64, one core each, read-only): `hooks-logcheck check` took **4.7 s** at 2.7 MB resident, `scripts/logcheck.py check` took **444.8 s** (7 min 25 s) at 135 MB, and their `--kv` output was identical. That is about 95 times, 440 MB/s against 4.6 MB/s. It is the same directory that made the soak's `backup.sh` run past its 180 s limit (36 times), because the Python checker reads each log about twice per backup. On a small sample (1.4 MB) the difference is 456 against 9.2 MB/s, which is what `tests/logcheck_test.py` prints.
 
 **Not claimed.** One directory, one machine, the second run (Python) with a warm page cache. The checker's authority report is pinned in CI (`docs/authority-logcheck.json`: no foreign function, bounded; `fs_write` is there for `trim` alone). The speed fixes the time of the check, not the size of the data: a directory that retention does not bound is still a large backup.
+
+## 55. The listen address: 127.0.0.1 unless asked otherwise
+
+**Status: built and tested** (`tests/bind_test.py`; `tests/config_test.cho`). Until this section the service listened with `tcp_listen`,
+which binds `INADDR_ANY`: every interface of the machine could reach it, and nothing in the settings could say otherwise. That mattered most
+for `POST /events` with no `ingest-token`, the development profile: anyone on the same network could post an event, and the service would
+sign it and deliver it. Measured on a Mac (2026-11-28, before the change): a connection to the machine's LAN address was served.
+
+**What changed.** The listener is made by `listen.open` (`src/listen.cho`, the one edition-9 file of the service), which calls
+`tcp_listen_on` (cancho `docs/native-sockets.md` section 12): one IPv4 address, written as a string literal so the program says which. The
+service chooses between two literals and no others:
+
+| `bind` | address | for |
+|---|---|---|
+| `loopback` (the default) | `127.0.0.1` | a service on one machine, or behind a reverse proxy on the same host |
+| `any` | `0.0.0.0` | a container (inside its own network namespace the service must listen on every interface, or the published port reaches nothing); a host that is reached directly |
+
+Any other value of `bind`, an address included, is refused at start (exit 2), as every setting's bad value is. An address the operator
+types is deliberately not offered: cancho binds only a literal, and a choice between two literals is what a reviewer can read.
+
+**Compatibility.** This changes the default. A deployment that reached the service from another machine without a proxy must now set
+`bind = any`. The container image does (`deploy/hooks.docker.conf`); `deploy/hooks.conf.example` documents the setting; the systemd unit's
+sample is the loopback default, behind the reverse proxy the sample already recommends for ports below 1024.
+
+**Authority.** Unchanged: the `Net` the service holds is not narrowed (it also delivers to endpoints and reaches the database), so the
+report says `net_in("")` as before (`docs/authority.json`, `docs/authority-pure.json`; `scripts/check-authority.sh` passes on both). The
+address is enforced at the call, where the compiler checks the literal, and not reported. Narrowing the inbound half to `"127.0.0.1:"`
+would show it, but a bound with a host half applies to the whole `Net`, and the outbound half needs `""`. *Not done:* splitting the `Net`.
+
+**Tests.** `tests/bind_test.py` starts the real service and connects to `127.0.0.1` and to the machine's other IPv4 address (found
+without sending a packet; skipped with a message on a machine that has none): with no `bind` and with `--bind loopback` the other
+address is refused; with `--bind any` and with `bind = any` in the file it is served; `--bind 0.0.0.0` is refused at start. Run against
+the binary before this section, it fails 9 checks of 13 (the default serves the other address; `bind` is not a setting). Measured on a Mac,
+2026-11-28; CI runs it on Linux.

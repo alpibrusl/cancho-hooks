@@ -16,7 +16,7 @@
 * **Per endpoint.** Event-type filters (`invoice.*`), custom headers, secret rotation with both signatures valid while receivers switch.
 * **Cron.** Schedules that fire exactly once, even if the service is killed mid-fire.
 * **Operable.** `/readyz`, Prometheus `/metrics`, graceful stop, backup and restore, retention that bounds the logs.
-* **Hard to run unsafe.** Scoped tokens, and a `production` profile that refuses to start open; deliveries go only to public addresses, checked at every attempt.
+* **Hard to run unsafe.** It listens on 127.0.0.1 unless told `bind = any`; scoped tokens, and a `production` profile that refuses to start open; deliveries go only to public addresses, checked at every attempt.
 * **`https` and PostgreSQL**, both optional: TLS with the chain and name verified; endpoints and an attempt history in a table.
 
 ## Install
