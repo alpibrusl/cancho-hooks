@@ -1,0 +1,851 @@
+edition 9;
+
+import std.buffer;
+import std.bytes;
+import std.io;
+import std.json;
+import std.map;
+import std.process;
+import sign;
+
+// `desktop-receiver` -- a subscriber for one machine: it takes the webhooks `hooks` delivers, checks their Standard Webhooks
+// signature, keeps each accepted event as one line of an inbox file and shows it as a macOS notification
+// (examples/desktop_receiver/README.md).
+//
+//     desktop-receiver --port <port> --secret-file <abs path> --inbox <abs path> [--notify 0|1]
+//
+// It listens on 127.0.0.1 and nowhere else (`tcp_listen_on`, the `Net` narrowed to "127.0.0.1:": no other interface can reach it). One
+// request a connection, one connection at a time; the answer is a status and a JSON body `{"ok":bool,"reason":"<name>"}`:
+//
+//   204 accepted    the event was appended to the inbox (then shown, when --notify 1)
+//   200 duplicate   an event with this webhook-id is in the inbox already: nothing written, nothing shown (a retry of a delivery whose
+//                   answer was lost is the usual cause; a 2xx stops `hooks` retrying it)
+//   400 malformed   not an HTTP/1.1 request this program reads (no Content-Length, a head over 8 KiB, a bad header)
+//   400 unsigned    a webhook-id, webhook-timestamp or webhook-signature header is missing or empty
+//   401 stale       webhook-timestamp is more than 300 s from this machine's clock
+//   401 bad-signature  no `v1,` signature in the header is HMAC-SHA256 of `<id>.<timestamp>.<body>` under the secret
+//   405 method      not POST
+//   413 too-large   a body over 65,536 bytes
+//   500 inbox       the inbox could not be appended to (`hooks` retries)
+//
+// The secret is the endpoint's `whsec_...` value, read once at start from --secret-file (one line; trailing white space ignored). The
+// notification is `/usr/bin/osascript` with a fixed `on run argv` script: the event's `text` and `title` (string fields of the JSON
+// body, when there are) reach it as arguments, never as script text, so a title holding quotes, a newline or AppleScript is shown as
+// written and runs nothing. Each is cut to 240 bytes on a character boundary.
+//
+// Authority: net_in("127.0.0.1:") (any port on loopback only; the bound "127.0.0.1" without the colon traps at run time under the 0.1.1 compiler), exec("/usr/bin/osascript"), the clock, the file system without a prefix
+// (the two paths are given at start), pipes and poll (the notification's deadline). No outbound network, no signals, no foreign code.
+
+fn osascript() -> [] &static [byte] {
+    return "/usr/bin/osascript";
+}
+
+fn max_head() -> [] int {
+    return 8192;
+}
+
+fn max_body() -> [] int {
+    return 65536;
+}
+
+fn tolerance_ms() -> [] int {
+    return 300000;
+}
+
+fn cut_at() -> [] int {
+    return 240;
+}
+
+fn usage() -> [] &static [byte] {
+    return "usage: desktop-receiver --port <port> --secret-file <abs path> --inbox <abs path> [--notify 0|1]\n";
+}
+
+// The value of `--name` in the arguments, or an empty slice.
+fn flag[&g](args: &g Args, name: &static [byte]) -> [args] &g [byte] {
+    var k = 1;
+    while k + 1 < arg_count(args) {
+        if bytes.equal(arg(args, k), name) {
+            return arg(args, k + 1);
+        }
+        k = k + 2;
+    }
+    return arg(args, 0)[0..0];
+}
+
+// Are the arguments pairs of known flags?
+fn flags_ok[&g](args: &g Args) -> [args] bool {
+    if arg_count(args) % 2 != 1 {
+        return false;
+    }
+    var k = 1;
+    while k < arg_count(args) {
+        let a = arg(args, k);
+        if !(bytes.equal(a, "--port") || bytes.equal(a, "--secret-file") || bytes.equal(a, "--inbox") || bytes.equal(a, "--notify")) {
+            return false;
+        }
+        k = k + 2;
+    }
+    return true;
+}
+
+// A decimal of 1 to 9 digits, or -1.
+fn nat[&t](t: &t [byte]) -> [] int {
+    if len(t) < 1 || len(t) > 9 {
+        return 0 - 1;
+    }
+    var n = 0;
+    var k = 0;
+    while k < len(t) {
+        let c = int_of(t[k]);
+        if c < 48 || c > 57 {
+            return 0 - 1;
+        }
+        n = n * 10 + c - 48;
+        k = k + 1;
+    }
+    return n;
+}
+
+// A decimal of 1 to 18 digits (a timestamp), or -1.
+fn nat18[&t](t: &t [byte]) -> [] int {
+    if len(t) < 1 || len(t) > 18 {
+        return 0 - 1;
+    }
+    var n = 0;
+    var k = 0;
+    while k < len(t) {
+        let c = int_of(t[k]);
+        if c < 48 || c > 57 {
+            return 0 - 1;
+        }
+        n = n * 10 + c - 48;
+        k = k + 1;
+    }
+    return n;
+}
+
+fn is_abs[&p](p: &p [byte]) -> [] bool {
+    return len(p) > 1 && int_of(p[0]) == 47;
+}
+
+fn lower(c: int) -> [] int {
+    if c >= 65 && c <= 90 {
+        return c + 32;
+    }
+    return c;
+}
+
+// Does `a` equal `b` ignoring ASCII case?
+fn same_name[&a, &b](a: &a [byte], b: &b [byte]) -> [] bool {
+    if len(a) != len(b) {
+        return false;
+    }
+    var k = 0;
+    while k < len(a) {
+        if lower(int_of(a[k])) != lower(int_of(b[k])) {
+            return false;
+        }
+        k = k + 1;
+    }
+    return true;
+}
+
+fn blank(c: int) -> [] bool {
+    return c == 32 || c == 9;
+}
+
+// `t` without leading and trailing blanks (and a trailing CR or LF).
+fn trim[&t](t: &t [byte]) -> [] &t [byte] {
+    var a = 0;
+    var b = len(t);
+    while a < b && blank(int_of(t[a])) {
+        a = a + 1;
+    }
+    while b > a && (blank(int_of(t[b - 1])) || int_of(t[b - 1]) == 13 || int_of(t[b - 1]) == 10) {
+        b = b - 1;
+    }
+    return t[a..b];
+}
+
+// The end of the head (the index just past CRLFCRLF) in `b`, or -1.
+fn head_end[&b](b: &b [byte]) -> [] int {
+    var k = 0;
+    while k + 3 < len(b) {
+        if int_of(b[k]) == 13 && int_of(b[k + 1]) == 10 && int_of(b[k + 2]) == 13 && int_of(b[k + 3]) == 10 {
+            return k + 4;
+        }
+        k = k + 1;
+    }
+    return 0 - 1;
+}
+
+// The value of header `name` in `head` (the request line first, then `Name: value` lines), trimmed; an empty slice when absent.
+// `found` tells an absent header from an empty one; a header twice is reported as `twice`.
+fn header[&h](head: &h [byte], name: &static [byte]) -> [] (&h [byte], bool, bool) {
+    var found = false;
+    var twice = false;
+    var value = head[0..0];
+    var k = 0;
+    // skip the request line
+    while k < len(head) && int_of(head[k]) != 10 {
+        k = k + 1;
+    }
+    k = k + 1;
+    while k < len(head) {
+        var e = k;
+        while e < len(head) && int_of(head[e]) != 10 {
+            e = e + 1;
+        }
+        let line = head[k..e];
+        var c = 0;
+        while c < len(line) && int_of(line[c]) != 58 {
+            c = c + 1;
+        }
+        if c < len(line) && same_name(line[0..c], name) {
+            if found {
+                twice = true;
+            }
+            found = true;
+            value = trim(line[c + 1..len(line)]);
+        }
+        k = e + 1;
+    }
+    return (value, found, twice);
+}
+
+// Do the first bytes of `head` say `POST `?
+fn is_post[&h](head: &h [byte]) -> [] bool {
+    return len(head) > 5 && bytes.equal(head[0..5], "POST ");
+}
+
+// Constant-time comparison of two slices of the same length.
+fn same[&a, &b](a: &a [byte], b: &b [byte]) -> [] bool {
+    if len(a) != len(b) {
+        return false;
+    }
+    var d = 0;
+    var k = 0;
+    while k < len(a) {
+        if int_of(a[k]) != int_of(b[k]) {
+            d = d + 1;
+        }
+        k = k + 1;
+    }
+    return d == 0;
+}
+
+// Is one of the space-separated signatures of `header` equal to `want`?
+fn signature_ok[&h, &w](header: &h [byte], want: &w [byte]) -> [] bool {
+    var ok = false;
+    var k = 0;
+    while k < len(header) {
+        while k < len(header) && int_of(header[k]) == 32 {
+            k = k + 1;
+        }
+        var e = k;
+        while e < len(header) && int_of(header[e]) != 32 {
+            e = e + 1;
+        }
+        if e > k && same(header[k..e], want) {
+            ok = true;
+        }
+        k = e;
+    }
+    return ok;
+}
+
+// The length of a cut of `t` to at most `most` bytes that does not split a UTF-8 character.
+fn cut_len[&t](t: &t [byte], most: int) -> [] int {
+    if len(t) <= most {
+        return len(t);
+    }
+    var n = most;
+    while n > 0 && int_of(t[n]) & 192 == 128 {
+        n = n - 1;
+    }
+    return n;
+}
+
+struct Verdict {
+    status: int,
+    reason: &static [byte],
+}
+
+fn verdict(status: int, reason: &static [byte]) -> [] Verdict {
+    return Verdict { status: status, reason: reason };
+}
+
+fn status_text(status: int) -> [] &static [byte] {
+    if status == 204 {
+        return "204 No Content";
+    }
+    if status == 200 {
+        return "200 OK";
+    }
+    if status == 400 {
+        return "400 Bad Request";
+    }
+    if status == 401 {
+        return "401 Unauthorized";
+    }
+    if status == 405 {
+        return "405 Method Not Allowed";
+    }
+    if status == 413 {
+        return "413 Content Too Large";
+    }
+    return "500 Internal Server Error";
+}
+
+// The whole answer for a verdict.
+fn answer[&h](heap: &!h Heap, v: Verdict) -> [heap] buffer.Buffer {
+    var body = buffer.empty(heap, 64);
+    if v.status != 204 {
+        body = buffer.append(heap, body, "{\"ok\":");
+        if v.status == 200 {
+            body = buffer.append(heap, body, "true");
+        } else {
+            body = buffer.append(heap, body, "false");
+        }
+        body = buffer.append(heap, body, ",\"reason\":\"");
+        body = buffer.append(heap, body, v.reason);
+        body = buffer.append(heap, body, "\"}");
+    }
+    var out = buffer.append(heap, buffer.empty(heap, 160), "HTTP/1.1 ");
+    out = buffer.append(heap, out, status_text(v.status));
+    out = buffer.append(heap, out, "\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: ");
+    borrow body as &bb in {
+        out = buffer.push_nat(heap, out, buffer.size(bb));
+        out = buffer.append(heap, out, "\r\n\r\n");
+        out = buffer.append(heap, out, buffer.bytes(bb));
+    }
+    buffer.drop(heap, body);
+    return out;
+}
+
+// Read one request from `conn`: (bytes, head length, body length) or a verdict that refuses it before the body is read.
+fn read_request[&h, &c](heap: &!h Heap, conn: &!c Conn) -> [heap, conn_read] (buffer.Buffer, int, int, Verdict) {
+    let cap = max_head() + max_body();
+    let all = box_slice(heap, cap, byte_of(0));
+    var have = 0;
+    var hend = 0 - 1;
+    var want = 0 - 1;
+    var bad = verdict(0, "");
+    var going = true;
+    borrow mut all as &!aw in {
+        let a = contents(aw);
+        while going {
+            if have >= cap {
+                going = false;
+            } else {
+                match conn_read(conn, a[have..cap]) {
+                    Received::Data(n) => {
+                        have = have + n;
+                    }
+                    Received::End => {
+                        going = false;
+                    }
+                    Received::Again => {
+                    }
+                    Received::Failed(e) => {
+                        going = false;
+                    }
+                }
+            }
+            if hend < 0 {
+                hend = head_end(a[0..have]);
+                if hend < 0 && have > max_head() {
+                    bad = verdict(400, "malformed");
+                    going = false;
+                }
+                if hend >= 0 {
+                    let head = a[0..hend];
+                    let (cl, found, twice) = header(head, "content-length");
+                    let n = nat(cl);
+                    if !is_post(head) {
+                        bad = verdict(405, "method");
+                        going = false;
+                    } else if !found || twice || n < 0 {
+                        bad = verdict(400, "malformed");
+                        going = false;
+                    } else if n > max_body() {
+                        bad = verdict(413, "too-large");
+                        going = false;
+                    } else {
+                        want = n;
+                    }
+                }
+            }
+            if want >= 0 && have >= hend + want {
+                going = false;
+            }
+        }
+    }
+    var out = buffer.empty(heap, have + 1);
+    borrow all as &ar in {
+        out = buffer.append(heap, out, contents(ar)[0..have]);
+    }
+    unbox_slice(heap, all);
+    if bad.status == 0 && (hend < 0 || want < 0 || have < hend + want) {
+        bad = verdict(400, "malformed");
+    }
+    return (out, hend, want, bad);
+}
+
+// The string field `name` of a JSON object `body`, decoded and cut, into a buffer (empty when there is none).
+fn text_field[&h, &b](heap: &!h Heap, body: &b [byte], name: &static [byte]) -> [heap] buffer.Buffer {
+    var out = buffer.empty(heap, 1);
+    let tape = box_slice(heap, json.tape_len(body), 0);
+    var parsed = false;
+    borrow mut tape as &!tw in {
+        parsed = json.parse(body, contents(tw)) > 0;
+    }
+    borrow tape as &tr in {
+        let tp = contents(tr);
+        if parsed && json.is_object(tp, 0) {
+            let v = json.get(body, tp, 0, name);
+            if v >= 0 && json.is_string(tp, v) {
+                let n = json.string_length(body, tp, v);
+                if n > 0 {
+                    let raw = box_slice(heap, n, byte_of(0));
+                    borrow mut raw as &!rw in {
+                        json.string_into(body, tp, v, contents(rw));
+                    }
+                    borrow raw as &rr in {
+                        let r = contents(rr);
+                        out = buffer.append(heap, out, r[0..cut_len(r, cut_at())]);
+                    }
+                    unbox_slice(heap, raw);
+                }
+            }
+        }
+    }
+    unbox_slice(heap, tape);
+    return out;
+}
+
+fn arg_push[&h, &a](heap: &!h Heap, b: buffer.Buffer, a: &a [byte]) -> [heap] buffer.Buffer {
+    return buffer.push(heap, buffer.append(heap, b, a), byte_of(0));
+}
+
+// Show the notification: osascript, a fixed script, the texts as arguments. The exit status, or -1.
+fn notify[&h, &x, &c, &m, &t](heap: &!h Heap, exec: &x Exec("/usr/bin/osascript"), clock: &c Clock, message: &m [byte], title: &t [byte]) -> [heap, exec("/usr/bin/osascript"), clock, poll] int {
+    var argv = buffer.empty(heap, 256);
+    argv = arg_push(heap, argv, "-e");
+    argv = arg_push(heap, argv, "on run argv");
+    argv = arg_push(heap, argv, "-e");
+    argv = arg_push(heap, argv, "display notification (item 2 of argv) with title (item 3 of argv)");
+    argv = arg_push(heap, argv, "-e");
+    argv = arg_push(heap, argv, "end run");
+    // A fixed first argument ends osascript's options, so a text that starts with `-` is never read as one.
+    argv = arg_push(heap, argv, "desktop-receiver");
+    argv = arg_push(heap, argv, message);
+    argv = arg_push(heap, argv, title);
+    var status = 0 - 1;
+    match process.channels() {
+        process.Channels::Failed(e) => {
+        }
+        process.Channels::Ok(to_child, child_in, from_child, child_out) => {
+            borrow argv as &ab in {
+                match exec_spawn(exec, osascript(), buffer.bytes(ab), "", Stdio::Pipe(child_in), Stdio::Pipe(child_out), Stdio::Null) {
+                    Spawned::Failed(e) => {
+                        process.close(to_child, from_child);
+                    }
+                    Spawned::Ok(child) => {
+                        let (got, ran) = process.capture(heap, clock, child, to_child, from_child, "", 4096, 10000);
+                        buffer.drop(heap, got);
+                        match ran {
+                            process.Ran::Code(n) => {
+                                status = n;
+                            }
+                            process.Ran::Signaled(s) => {
+                            }
+                            process.Ran::TimedOut => {
+                            }
+                            process.Ran::TooMuch => {
+                            }
+                            process.Ran::Failed(e) => {
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    buffer.drop(heap, argv);
+    return status;
+}
+
+// Append `line` to the inbox and sync it. 0 or an errno (-1 for a short write).
+fn append[&f, &p, &l](fs: &f Fs(""), path: &p [byte], line: &l [byte]) -> [fs_write(""), file_write] int {
+    match open_append(fs, path) {
+        Opened::Failed(e) => {
+            return e;
+        }
+        Opened::Ok(opened) => {
+            var file = opened;
+            var status = 0;
+            borrow mut file as &!x in {
+                match file_write(x, line) {
+                    Done::Ok(n) => {
+                        if n != len(line) {
+                            status = 0 - 1;
+                        }
+                    }
+                    Done::Failed(e) => {
+                        status = e;
+                    }
+                }
+                if status == 0 {
+                    match file_sync(x) {
+                        Done::Ok(n) => {
+                        }
+                        Done::Failed(e) => {
+                            status = e;
+                        }
+                    }
+                }
+            }
+            file_close(file);
+            return status;
+        }
+    }
+}
+
+// The inbox line of an accepted event.
+fn inbox_line[&h, &i, &b](heap: &!h Heap, id: &i [byte], ts: int, now: int, body: &b [byte]) -> [heap] buffer.Buffer {
+    var w = json.begin_object(heap, json.writer(heap, len(body) + 128));
+    w = json.put_string(heap, json.put_key(heap, w, "webhook_id"), id);
+    w = json.put_int(heap, json.put_key(heap, w, "webhook_timestamp"), ts);
+    w = json.put_int(heap, json.put_key(heap, w, "received_ms"), now);
+    w = json.put_string(heap, json.put_key(heap, w, "payload"), body);
+    return buffer.push(heap, json.finish(json.end_object(heap, w)), byte_of(10));
+}
+
+// The ids already in the inbox (each line's `webhook_id`), so a restart does not show an event twice.
+fn known_ids[&h, &f, &p](heap: &!h Heap, fs: &f Fs(""), path: &p [byte]) -> [heap, fs_read(""), file_read] map.Map[int] {
+    var ids = map.empty(heap, 64, 0, 7);
+    match open_read(fs, path) {
+        Opened::Failed(e) => {
+            return ids;
+        }
+        Opened::Ok(opened) => {
+            var file = opened;
+            var data = buffer.empty(heap, 4096);
+            let chunk = box_slice(heap, 4096, byte_of(0));
+            var going = true;
+            borrow mut file as &!x in {
+                borrow mut chunk as &!cw in {
+                    while going {
+                        match file_read(x, contents(cw)) {
+                            Read::Got(n) => {
+                                data = buffer.append(heap, data, contents(cw)[0..n]);
+                            }
+                            Read::End => {
+                                going = false;
+                            }
+                            Read::Failed(e) => {
+                                going = false;
+                            }
+                        }
+                    }
+                }
+            }
+            file_close(file);
+            unbox_slice(heap, chunk);
+            borrow data as &db in {
+                let d = buffer.bytes(db);
+                var k = 0;
+                while k < len(d) {
+                    var e = k;
+                    while e < len(d) && int_of(d[e]) != 10 {
+                        e = e + 1;
+                    }
+                    let line = d[k..e];
+                    let tape = box_slice(heap, json.tape_len(line), 0);
+                    var parsed = false;
+                    borrow mut tape as &!tw in {
+                        parsed = json.parse(line, contents(tw)) > 0;
+                    }
+                    borrow tape as &tr in {
+                        let tp = contents(tr);
+                        if parsed && json.is_object(tp, 0) {
+                            let v = json.get(line, tp, 0, "webhook_id");
+                            if v >= 0 && json.is_string(tp, v) && json.string_plain(tp, v) {
+                                ids = map.put(heap, ids, json.string_view(line, tp, v), 1);
+                            }
+                        }
+                    }
+                    unbox_slice(heap, tape);
+                    k = e + 1;
+                }
+            }
+            buffer.drop(heap, data);
+            return ids;
+        }
+    }
+}
+
+// Judge one request; on acceptance, the inbox line is appended and `shown` says whether to notify.
+fn judge[&h, &f, &c, &r, &k, &p](heap: &!h Heap, fs: &f Fs(""), clock: &c Clock, req: &r [byte], hend: int, key: &k [byte], inbox: &p [byte], ids: map.Map[int]) -> [heap, fs_write(""), file_write, clock] (Verdict, map.Map[int], bool) {
+    var seen = ids;
+    let head = req[0..hend];
+    let body = req[hend..len(req)];
+    let (id, idf, idt) = header(head, "webhook-id");
+    let (ts, tsf, tst) = header(head, "webhook-timestamp");
+    let (sig, sigf, sigt) = header(head, "webhook-signature");
+    if !idf || !tsf || !sigf || len(id) == 0 || len(sig) == 0 || idt || tst || sigt {
+        return (verdict(400, "unsigned"), seen, false);
+    }
+    let t = nat18(ts);
+    if t < 0 {
+        return (verdict(400, "unsigned"), seen, false);
+    }
+    let now = clock_unix_ms(clock);
+    let at = t * 1000;
+    if at > now + tolerance_ms() || at < now - tolerance_ms() {
+        return (verdict(401, "stale"), seen, false);
+    }
+    var good = false;
+    region a {
+        let out = alloc_slice[a](64, byte_of(0));
+        let n = sign.signature(heap, key, id, ts, body, out);
+        good = signature_ok(sig, out[0..n]);
+    }
+    if !good {
+        return (verdict(401, "bad-signature"), seen, false);
+    }
+    var dup = false;
+    borrow seen as &sr in {
+        dup = map.has(sr, id);
+    }
+    if dup {
+        return (verdict(200, "duplicate"), seen, false);
+    }
+    let line = inbox_line(heap, id, t, now, body);
+    var st = 0;
+    borrow line as &lb in {
+        st = append(fs, inbox, buffer.bytes(lb));
+    }
+    buffer.drop(heap, line);
+    if st != 0 {
+        return (verdict(500, "inbox"), seen, false);
+    }
+    seen = map.put(heap, seen, id, 1);
+    return (verdict(204, "accepted"), seen, true);
+}
+
+// Serve for ever (until the listener fails). The exit status.
+fn serve[&h, &i, &n, &f, &x, &c, &k, &p](heap: &!h Heap, io: &!i Io, net: &n Net("127.0.0.1:"), fs: &f Fs(""), exec: &x Exec("/usr/bin/osascript"), clock: &c Clock, port: int, key: &k [byte], inbox: &p [byte], show: bool) -> [heap, net_in("127.0.0.1:"), conn_accept, conn_read, conn_write, fs_read(""), fs_write(""), file_read, file_write, exec("/usr/bin/osascript"), clock, poll, err_write] int {
+    var ids = known_ids(heap, fs, inbox);
+    match tcp_listen_on(net, "127.0.0.1", port, 16, 0) {
+        Listening::Failed(e) => {
+            io.error_all(io, "desktop-receiver: cannot listen on 127.0.0.1\n");
+            map.drop(heap, ids);
+            return 3;
+        }
+        Listening::Ok(l) => {
+            var listener = l;
+            io.error_all(io, "desktop-receiver: listening on 127.0.0.1\n");
+            var going = true;
+            borrow mut listener as &!lh in {
+                while going {
+                    match tcp_accept(lh) {
+                        Accepted::Ok(c) => {
+                            var conn = c;
+                            borrow mut conn as &!ch in {
+                                let (req, hend, blen, bad) = read_request(heap, ch);
+                                var v = bad;
+                                var show_it = false;
+                                var message = buffer.empty(heap, 1);
+                                var title = buffer.empty(heap, 1);
+                                if v.status == 0 {
+                                    borrow req as &rb in {
+                                        let r = buffer.bytes(rb);
+                                        let (got, more, shown) = judge(heap, fs, clock, r[0..hend + blen], hend, key, inbox, ids);
+                                        v = got;
+                                        ids = more;
+                                        show_it = shown;
+                                        if shown {
+                                            buffer.drop(heap, message);
+                                            buffer.drop(heap, title);
+                                            message = text_field(heap, r[hend..hend + blen], "text");
+                                            title = text_field(heap, r[hend..hend + blen], "title");
+                                        }
+                                    }
+                                }
+                                buffer.drop(heap, req);
+                                let out = answer(heap, v);
+                                borrow out as &ob in {
+                                    match conn_write(ch, buffer.bytes(ob)) {
+                                        Sent::Wrote(w) => {
+                                        }
+                                        Sent::Again => {
+                                        }
+                                        Sent::Failed(e) => {
+                                        }
+                                    }
+                                }
+                                buffer.drop(heap, out);
+                                io.error_all(io, "desktop-receiver: ");
+                                io.error_all(io, v.reason);
+                                io.error_all(io, "\n");
+                                if show_it && show {
+                                    var m = buffer.empty(heap, 1);
+                                    borrow message as &mb in {
+                                        if buffer.size(mb) == 0 {
+                                            buffer.drop(heap, m);
+                                            m = buffer.append(heap, buffer.empty(heap, 32), "an event was received");
+                                        } else {
+                                            buffer.drop(heap, m);
+                                            m = buffer.append(heap, buffer.empty(heap, buffer.size(mb) + 1), buffer.bytes(mb));
+                                        }
+                                    }
+                                    var t = buffer.empty(heap, 1);
+                                    borrow title as &tb in {
+                                        if buffer.size(tb) == 0 {
+                                            buffer.drop(heap, t);
+                                            t = buffer.append(heap, buffer.empty(heap, 16), "cancho-hooks");
+                                        } else {
+                                            buffer.drop(heap, t);
+                                            t = buffer.append(heap, buffer.empty(heap, buffer.size(tb) + 1), buffer.bytes(tb));
+                                        }
+                                    }
+                                    var st = 0;
+                                    borrow m as &mm in {
+                                        borrow t as &tt in {
+                                            st = notify(heap, exec, clock, buffer.bytes(mm), buffer.bytes(tt));
+                                        }
+                                    }
+                                    buffer.drop(heap, m);
+                                    buffer.drop(heap, t);
+                                    if st == 0 {
+                                        io.error_all(io, "desktop-receiver: notification shown\n");
+                                    } else {
+                                        io.error_all(io, "desktop-receiver: notification failed\n");
+                                    }
+                                }
+                                buffer.drop(heap, message);
+                                buffer.drop(heap, title);
+                            }
+                            conn_close(conn);
+                        }
+                        Accepted::Again => {
+                        }
+                        Accepted::Failed(e) => {
+                            going = false;
+                        }
+                    }
+                }
+            }
+            listener_close(listener);
+            map.drop(heap, ids);
+            return 4;
+        }
+    }
+}
+
+// The secret: the file's first line, trimmed; its key into `out` (the key's length, or -1).
+fn read_secret[&h, &f, &p](heap: &!h Heap, fs: &f Fs(""), path: &p [byte]) -> [heap, fs_read(""), file_read] buffer.Buffer {
+    var key = buffer.empty(heap, 1);
+    match open_read(fs, path) {
+        Opened::Failed(e) => {
+            return key;
+        }
+        Opened::Ok(opened) => {
+            var file = opened;
+            let raw = box_slice(heap, 512, byte_of(0));
+            var n = 0;
+            borrow mut file as &!x in {
+                borrow mut raw as &!rw in {
+                    match file_read(x, contents(rw)) {
+                        Read::Got(k) => {
+                            n = k;
+                        }
+                        Read::End => {
+                        }
+                        Read::Failed(e) => {
+                        }
+                    }
+                }
+            }
+            file_close(file);
+            borrow raw as &rr in {
+                let r = contents(rr);
+                var e = 0;
+                while e < n && int_of(r[e]) != 10 {
+                    e = e + 1;
+                }
+                let secret = trim(r[0..e]);
+                region a {
+                    let out = alloc_slice[a](256, byte_of(0));
+                    let kl = sign.secret_key(secret, out);
+                    if kl > 0 {
+                        buffer.drop(heap, key);
+                        key = buffer.append(heap, buffer.empty(heap, kl), out[0..kl]);
+                    }
+                }
+            }
+            unbox_slice(heap, raw);
+            return key;
+        }
+    }
+}
+
+fn main(world: World) -> [] int {
+    let Split { io, ffi, fs, heap, args, net, clock, signals, exec, tty } = split(world);
+    release(ffi);
+    release(signals);
+    release(tty);
+    let lo = narrow(net, "127.0.0.1:");
+    let osa = narrow(exec, "/usr/bin/osascript");
+    var console = io;
+    var memory = heap;
+    var code = 2;
+    borrow args as &g in {
+        let port = nat(flag(g, "--port"));
+        let secret = flag(g, "--secret-file");
+        let inbox = flag(g, "--inbox");
+        let nf = flag(g, "--notify");
+        let show = len(nf) == 0 || bytes.equal(nf, "1");
+        borrow mut console as &!i in {
+            if !flags_ok(g) || port < 1 || port > 65535 || !is_abs(secret) || !is_abs(inbox) || len(nf) > 0 && !bytes.equal(nf, "0") && !bytes.equal(nf, "1") {
+                io.error_all(i, usage());
+                code = 2;
+            } else {
+                borrow mut memory as &!h in {
+                    borrow fs as &f in {
+                        let key = read_secret(h, f, secret);
+                        var kl = 0;
+                        borrow key as &kb in {
+                            kl = buffer.size(kb);
+                        }
+                        if kl == 0 {
+                            io.error_all(i, "desktop-receiver: the secret file cannot be read or is not a whsec_ base64 secret\n");
+                            code = 2;
+                        } else {
+                            borrow lo as &n in {
+                                borrow osa as &x in {
+                                    borrow clock as &c in {
+                                        borrow key as &kb in {
+                                            code = serve(h, i, n, f, x, c, port, buffer.bytes(kb), inbox, show);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        buffer.drop(h, key);
+                    }
+                }
+            }
+        }
+    }
+    release(args);
+    release(lo);
+    release(osa);
+    release(fs);
+    release(clock);
+    release(console);
+    release(memory);
+    return code;
+}
