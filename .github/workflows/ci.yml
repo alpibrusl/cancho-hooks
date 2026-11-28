@@ -46,7 +46,7 @@ jobs:
       - name: Formatting
         if: matrix.shard == 'b'
         working-directory: hooks
-        run: cancho fmt --check src tools
+        run: cancho fmt --check src tools examples/desktop_receiver
 
       # The service is linked against OpenSSL (src/ossl.cho; scripts/build.sh links it with -l ssl -l crypto) and its tests of https use the `openssl` command to make certificates.
       - name: OpenSSL (the development files to link against, and the command the tests make certificates with)
@@ -106,6 +106,11 @@ jobs:
         if: matrix.shard == 'c'
         working-directory: hooks
         run: python3 tests/sign_test.py build/sign_probe
+
+      - name: The desktop receiver (loopback only; every answer; the signature against the reference library; untrusted text reaches the notification as arguments only)
+        if: matrix.shard == 'c'
+        working-directory: hooks
+        run: python3 tests/desktop_receiver_test.py
 
       - name: Settings, from a file and from flags (precedence, refusals)
         if: matrix.shard == 'b'

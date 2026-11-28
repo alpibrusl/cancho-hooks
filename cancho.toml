@@ -65,6 +65,13 @@ name = "hooks-logcheck"
 sources = ["tools/logcheck.cho", "src/logguard.cho", "src/state.cho", "src/store.cho"]
 std = true
 
+# The desktop receiver (examples/desktop_receiver/README.md): a subscriber for one machine, loopback only, that checks the signature, keeps an
+# inbox and shows a macOS notification. Its own sources and the signing module, nothing else of the service.
+[[bin]]
+name = "desktop-receiver"
+sources = ["examples/desktop_receiver/receiver.cho", "src/sign.cho"]
+std = true
+
 # The unit tests (`cancho test`): each set is run against the installed libraries.
 [[test]]
 name = "state"
