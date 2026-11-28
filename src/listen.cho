@@ -1,0 +1,19 @@
+edition 9;
+
+module listen;
+
+// `listen` -- the one address the service's listener is bound to (`bind` in the settings, `docs/design.md` section 55).
+//
+// `tcp_listen` binds every interface of the machine. `tcp_listen_on` (cancho `docs/native-sockets.md` section 12, edition 9) binds one
+// IPv4 address, and the address must be a string literal so the program a reviewer reads says which. The service chooses between two:
+// `127.0.0.1` (the default, `bind = loopback`: only this machine can connect) and `0.0.0.0` (`bind = any`: every interface, what a
+// container needs inside its own network namespace, and what `tcp_listen` always did). No address an operator types is bound.
+//
+// This module is the only edition-9 file of the service; `hooks.cho` stays at its edition and calls `open`.
+
+pub fn open[&n](net: &n Net(""), any: bool, port: int, backlog: int) -> [net_in("")] Listening {
+    if any {
+        return tcp_listen_on(net, "0.0.0.0", port, backlog, 0);
+    }
+    return tcp_listen_on(net, "127.0.0.1", port, backlog, 0);
+}

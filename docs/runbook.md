@@ -123,6 +123,7 @@ Settings come from the defaults, then `--config <file>`, then the flags in the o
 | key | default | what to know |
 |---|---|---|
 | `port` | required | 1 to 65535. Not below 1024 under the unit (no capability): put a reverse proxy in front |
+| `bind` | `loopback` | `loopback`: listen on 127.0.0.1 alone, so only this machine connects (a reverse proxy on the same host). `any`: every interface, what the container image sets and what the service did before `design.md` section 55. Nothing else, an address included |
 | `dir` | required | the data directory: the events log (`events.seg`, `events-N.seg`, `events.first`), `delivery.seg`, `compact.lock`, and (no database) `endpoints.conf` |
 | `schedule` | `5000,300000,1800000,7200000,18000000,36000000,50400000,72000000,86400000` | retry delays in ms; after the last, the event is a dead letter for that endpoint. Nine delays is ten attempts over about 24 hours |
 | `deadline-ms` | `2000` | how long one attempt may take, connect to status line |

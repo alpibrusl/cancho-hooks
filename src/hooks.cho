@@ -38,6 +38,7 @@ import view;
 import queries;
 import pg.pool;
 import manage;
+import listen;
 import pg;
 import roster;
 import record;
@@ -5958,7 +5959,7 @@ fn main(world: World) -> [] int {
                                                     } else {
                                                         rt_init(contents(dvw), config.retention_days(cfg), config.retention_ms_knob(cfg), window_ms, config.delivery_log_bytes(cfg), config.max_age_days(cfg), config.max_age_ms_knob(cfg));
                                                         borrow net as &nn in {
-                                                            match tcp_listen(nn, port, 1024, 0) {
+                                                            match listen.open(nn, config.bind_any(cfg), port, 1024) {
                                                                 Listening::Ok(l) => {
                                                                     var listener = l;
                                                                     borrow mut listener as &!lh in {

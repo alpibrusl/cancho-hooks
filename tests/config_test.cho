@@ -558,6 +558,14 @@ fn test_name_server_trust_store_and_resumption() -> [] int {
         test.assert(!config.keep_alive(cfg));
         test.assert_eq(config.set(cfg, blob, "keep-alive", "1"), 0);
         test.assert(config.keep_alive(cfg));
+        // `bind` (`docs/design.md` section 55): loopback until set, `loopback` or `any` only.
+        test.assert(!config.bind_any(cfg));
+        test.assert_eq(config.set(cfg, blob, "bind", "any"), 0);
+        test.assert(config.bind_any(cfg));
+        test.assert(config.set(cfg, blob, "bind", "0.0.0.0") != 0);
+        test.assert(config.bind_any(cfg));
+        test.assert_eq(config.set(cfg, blob, "bind", "loopback"), 0);
+        test.assert(!config.bind_any(cfg));
         test.assert_eq(config.parse_file("dns-server = 192.168.1.1:5300\ntls-resume = 0\n", cfg, blob), 0);
         test.assert_eq(config.dns_port(cfg), 5300);
         test.assert(!config.tls_resume(cfg));
