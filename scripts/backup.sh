@@ -8,7 +8,7 @@
 #                     [--pg-database hooks [--pg-host H] [--pg-port P] [--pg-user U] [--skip-attempts]]
 #
 # The result is one directory, <out>/hooks-backup-<UTC time>/, written under a temporary name and renamed only after it
-# verified: the files, SHA256SUMS, MANIFEST (format lexsys-hooks-backup/2) and (if a database was named) hooks.pgdump. It holds every endpoint secret in the
+# verified: the files, SHA256SUMS, MANIFEST (format cancho-hooks-backup/2) and (if a database was named) hooks.pgdump. It holds every endpoint secret in the
 # clear (as the table and endpoints.conf do): the directory is created 0700, keep it where you keep secrets.
 # A password for the database is not accepted on the command line: use ~/.pgpass or PGPASSWORD, as for any libpq tool.
 #
@@ -181,7 +181,7 @@ fi
 kv=$("${logcheck[@]}" check "$work" --kv) || die 4 "the copied pair is not consistent (see above); nothing was kept"
 
 {
-  echo "format=lexsys-hooks-backup/2"
+  echo "format=cancho-hooks-backup/2"
   echo "mode=$mode"
   echo "created_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   echo "source_dir=$dir"

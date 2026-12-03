@@ -173,8 +173,8 @@ fn head_of[&b](buf: &b [byte], got: int) -> [] (int, int, int, int, int, int, in
     if !is_events_header(buf, 0) || b.1 != 7 || b.3 != 32 || int_of(buf[b.0]) != 's' || int_of(buf[b.0 + 1]) != 'e' {
         return (3, 0, 0, 0, 0, 0, 1);
     }
-    // `lexsys-hooks events <digits>`
-    let prefix = "lexsys-hooks events ";
+    // `cancho-hooks events <digits>`
+    let prefix = "cancho-hooks events ";
     if a.3 <= len(prefix) {
         return (3, 0, 0, 0, 0, 0, 2);
     }

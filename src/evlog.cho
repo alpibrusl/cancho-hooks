@@ -166,7 +166,7 @@ pub fn put_header[&o](out: &!o [byte], k: int, base: int, first_id: int, created
         let stamp = alloc_slice[a](8, byte_of(0));
         record.put_u64(stamp, 0, created);
         let p = record.begin(out, 0, 0, 0, 3);
-        var end = record.put_pair(out, p, "format", "lexsys-hooks events 2");
+        var end = record.put_pair(out, p, "format", "cancho-hooks events 2");
         end = record.put_pair(out, end, "segment", seg);
         end = record.put_pair(out, end, "created", stamp);
         size = record.seal(out, 0, end);
@@ -200,7 +200,7 @@ pub fn parse_head[&b](buf: &b [byte], n: int) -> [] (int, int, int, int, int, in
         return (5, 0, 0, 0, 0, 0, 0);
     }
     let text = buf[f.2..f.2 + f.3];
-    let prefix = "lexsys-hooks events ";
+    let prefix = "cancho-hooks events ";
     if !bytes.starts_with(text, prefix) || len(text) == len(prefix) {
         return (5, 0, 0, 0, 0, 0, 0);
     }
