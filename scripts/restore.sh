@@ -66,13 +66,13 @@ if [ -n "$pg_db" ]; then command -v pg_restore >/dev/null || die 2 "pg_restore i
 # 1. The backup itself.
 if [ ! -f "$backup/MANIFEST" ] || [ ! -f "$backup/SHA256SUMS" ]; then die 4 "$backup has no MANIFEST or SHA256SUMS: not a backup of this script"; fi
 # /1 is a backup of one events.seg; /2 lists the segments of the events log (retention: docs/retention.md) in `events_files=`.
-if grep -qx 'format=lexsys-hooks-backup/2' "$backup/MANIFEST"; then
+if grep -qx 'format=cancho-hooks-backup/2' "$backup/MANIFEST"; then
   events_files=$(sed -n 's/^events_files=//p' "$backup/MANIFEST")
   [ -n "$events_files" ] || die 4 "the MANIFEST lists no events files"
-elif grep -qx 'format=lexsys-hooks-backup/1' "$backup/MANIFEST"; then
+elif grep -qx 'format=cancho-hooks-backup/1' "$backup/MANIFEST"; then
   events_files=events.seg
 else
-  die 4 "unknown backup format ($(grep '^format=' "$backup/MANIFEST" || echo none)): this script reads lexsys-hooks-backup/1 and /2"
+  die 4 "unknown backup format ($(grep '^format=' "$backup/MANIFEST" || echo none)): this script reads cancho-hooks-backup/1 and /2"
 fi
 (cd "$backup" && sha256sum --quiet -c SHA256SUMS) || die 4 "a checksum does not match: the backup is damaged"
 for f in $events_files delivery.seg; do

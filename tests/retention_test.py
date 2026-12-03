@@ -308,7 +308,7 @@ def record(ms, pairs, seq=0):
 
 
 def event_header(k, base, first_id, created, version=2):
-    return record(0, [(b"format", b"lexsys-hooks events %d" % version), (b"segment", struct.pack("<4Q", k, base, first_id, created)),
+    return record(0, [(b"format", b"cancho-hooks events %d" % version), (b"segment", struct.pack("<4Q", k, base, first_id, created)),
                       (b"created", struct.pack("<Q", created))])
 
 
@@ -585,7 +585,7 @@ def stage_formats():
     ev = open(os.path.join(d, "events.seg"), "rb").read()
     recs, _ = chaos.read_log(ev, headers=True)
     check("formats: a new events.seg begins with a header: id 0, three pairs, format 2", recs[0][0] == 0 and [k for k, _ in recs[0][1]] == [b"format", b"segment", b"created"]
-          and recs[0][1][0][1] == b"lexsys-hooks events 2" and len(recs) == 2, str(recs[0]))
+          and recs[0][1][0][1] == b"cancho-hooks events 2" and len(recs) == 2, str(recs[0]))
     k, base, first, created = struct.unpack("<4Q", recs[0][1][1][1])
     check("formats: ... saying it is segment 0, at logical offset 0, whose first event is 1", (k, base, first) == (0, 0, 1) and abs(created - NOW()) < 60000, str((k, base, first, created)))
     o = outcomes_of(d, headers=True)

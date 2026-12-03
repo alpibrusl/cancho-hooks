@@ -217,7 +217,7 @@ def read_header(data):
     if ms != 0 or len(pairs) != 3 or pairs[0][0] != b"format" or pairs[1][0] != b"segment" or len(pairs[1][1]) != 32:
         return ("bad", "the first record is not a header this code knows")
     text = pairs[0][1]
-    prefix = b"lexsys-hooks events "
+    prefix = b"cancho-hooks events "
     if not text.startswith(prefix) or not text[len(prefix):].isdigit():
         return ("bad", "an unreadable format")
     version = int(text[len(prefix):])

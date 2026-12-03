@@ -348,7 +348,7 @@ The limit is **1,024 endpoints** (an id is still up to 999,999). `POST /endpoint
 | `attempts` table | PostgreSQL | no: best-effort history. `--skip-attempts` leaves it out |
 | the settings file | `/etc/hooks/` | yes, from your configuration management; it is not in the data directory |
 
-`scripts/backup.sh` writes one directory (`hooks-backup-<UTC time>/`) with the files (`MANIFEST` format `lexsys-hooks-backup/2` (the product's former name, kept: it is the format identifier that `restore.sh` accepts, and backups made before the rename carry it) lists the segments; a `/1` backup of the layout before retention restores as it was), `hooks.pgdump`, `MANIFEST` and `SHA256SUMS`, 0700, under a temporary name that is renamed only after it verified. **It holds every secret in the clear.**
+`scripts/backup.sh` writes one directory (`hooks-backup-<UTC time>/`) with the files (`MANIFEST` format `cancho-hooks-backup/2` (a backup made before 2026-12-03 carries the product's old name there and is refused as an unknown format) lists the segments; a `/1` backup of the layout before retention restores as it was), `hooks.pgdump`, `MANIFEST` and `SHA256SUMS`, 0700, under a temporary name that is renamed only after it verified. **It holds every secret in the clear.**
 
 ### 4.2 Take one
 
