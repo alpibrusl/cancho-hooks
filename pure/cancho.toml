@@ -4,7 +4,7 @@
 
 [package]
 name = "hooks-pure"
-cancho = "0.1.1"
+cancho = "0.1.2"
 
 [dependencies.log]
 git = "https://github.com/alpibrusl/cancho-log"
@@ -39,7 +39,7 @@ path = ".cancho-vcs"
 # cancho's own TLS client and the certificate verifier it needs (cancho epic #197).
 [dependencies.tls]
 git = "https://github.com/alpibrusl/cancho"
-rev = "d44389e2badad0cff5cb3b25b027f01e296b5f38"
+rev = "431f76288e9bbcfa361f608e1355b55b2de25523"
 path = "packages/tls/.cancho-vcs/tls"
 
 [[bin]]

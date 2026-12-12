@@ -4,7 +4,7 @@
 
 [package]
 name = "hooks"
-cancho = "0.1.1"
+cancho = "0.1.2"
 
 [dependencies.log]
 git = "https://github.com/alpibrusl/cancho-log"
